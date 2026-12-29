@@ -4,33 +4,47 @@
 [![CI](https://github.com/SametAtas/rein/actions/workflows/ci.yml/badge.svg)](https://github.com/SametAtas/rein/actions/workflows/ci.yml)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-Deterministic guardrails for AI-written code. rein catches what coding agents
-get wrong - leaked secrets, unsafe calls, imports that do not resolve, junk
-files, and commit-hygiene problems - turns them into a PASS / WARN / BLOCK
-verdict with fix guidance, and gates the code before it runs. It makes no LLM
-calls and no network requests: a reproducible check you can run in CI, a git
-hook, your editor, or an agent's own loop. Website: <https://rein.software>
+rein checks AI-written code for leaked secrets, unsafe calls, imports that do
+not resolve, junk files, and commit-hygiene problems. It returns PASS, WARN, or
+BLOCK with fix guidance, so a CI job, git hook, editor, or agent loop can stop
+before that code runs. The checks are deterministic and make no LLM calls: the
+same input yields the same verdict. Website: <https://rein.software>
 
-Detection lives in pure functions under `rein.core`; the value is the engine
-around them - policy, verdict, steering, and remediation. The core stays
-dependency-free and can also govern best-of-breed external detectors (bandit,
-gitleaks, ruff, semgrep) as optional adapters. Thin adapters expose it: a CLI,
-an MCP server, a git pre-commit hook, a GitHub Action, and a VS Code extension.
+Try it:
+
+```bash
+pipx install rein-engine
+rein review .
+```
 
 ## Example
+
+This is real `rein review` output for a short Python file that assigns an AWS
+access key ID and calls `eval`. Color codes are omitted.
 
 ```text
 $ rein review app.py
 [CRITICAL] secret.aws-access-key            app.py:3
            Possible AWS access key ID committed in source.
+           AKIA************MPLE
 [HIGH    ] security.eval-exec               app.py:6
            Use of eval/exec runs arbitrary code; avoid it or strictly validate input.
+           eval(...)
+
+2 finding(s).
 
 Verdict: BLOCK
 ```
 
 The verdict is `BLOCK`, so `rein` exits non-zero and the CI step, hook, or agent
-loop stops until the code is fixed.
+loop stops until the code is fixed. `rein review --explain` prints fix guidance
+for each finding.
+
+The built-in checks make no network requests. Detection lives in pure functions
+under `rein.core`. Policy, verdict, and remediation sit around those checks.
+Optional adapters can also run bandit, gitleaks, ruff, and semgrep when those
+tools are installed. The same engine is available as a CLI, an MCP server, a
+git pre-commit hook, a GitHub Action, and a VS Code extension.
 
 ## Install
 
@@ -77,17 +91,20 @@ rein lint --format json src/
 # Check a commit message and the staged files
 rein commit-check -m "feat(auth): add token refresh"
 rein commit-check                 # uses the last commit message and staged files
-# Note: commit-check and pre-commit hooks will strictly flag any modifications to rein's own config files as HIGH.
-# They also provide advisory warnings (MEDIUM/LOW) if you attempt to commit junk/slop files (e.g. .DS_Store, temp.py).
 ```
 
-`rein` exits non-zero on any finding at HIGH severity or above, so it works as a
-CI step or a pre-commit hook.
+`rein review` exits non-zero on a BLOCK verdict. `rein scan`, `rein lint`,
+`rein security`, and `rein commit-check` exit non-zero on any finding at HIGH
+severity or above.
+
+`commit-check` and the pre-commit hook report changes to rein's own config
+files as HIGH. They also warn (MEDIUM or LOW) on junk paths such as
+`.DS_Store` or `temp.py`.
 
 ### GitHub Action
 
-You can drop `rein` directly into your GitHub Actions pipeline. It reviews a
-path and uploads the findings as SARIF, so they surface in the Security tab:
+The action reviews a path and writes SARIF. With upload left on, findings
+appear in the GitHub Security tab:
 
 ```yaml
 name: CI
@@ -113,10 +130,10 @@ Code scanning (the Security tab) needs GitHub Advanced Security on private
 repositories. Where it is unavailable, set `upload: false` to produce the SARIF
 file as a build artifact instead of uploading it.
 
-## Coding agent integrations
+## Integrations
 
-rein plugs into agents you already use, as a deterministic gate on the code they
-write. Same code, same verdict, no extra model calls for the check.
+rein can gate code from agents and editors. The check is the same engine as
+the CLI.
 
 ### aider
 
@@ -126,33 +143,100 @@ aider lints every file it edits. Point its lint command at rein:
 aider --lint-cmd "rein review"
 ```
 
-After each edit aider runs `rein review <file>`; on a BLOCK it feeds rein's
+After each edit aider runs `rein review <file>`. On a BLOCK it feeds rein's
 findings back to the model to fix before continuing.
+
+### Strands
+
+[`rein-strands`](https://github.com/SametAtas/rein-strands)
+([PyPI](https://pypi.org/project/rein-strands/)) is a Strands hook. It reviews
+the code or command a tool is about to run and cancels the call before the tool
+executes when the verdict is HIGH or above:
+
+```bash
+pip install rein-strands
+```
+
+```python
+from rein_strands import ReinToolGuard
+
+agent = Agent(
+    model=model,
+    tools=[shell, file_write, python_repl],
+    hooks=[ReinToolGuard()],
+)
+```
 
 ### OpenHands
 
-[`rein-openhands`](https://github.com/SametAtas/rein-openhands) is a deterministic
-`SecurityAnalyzer`, a no-LLM alternative to the built-in `LLMSecurityAnalyzer`:
+[`rein-openhands`](https://github.com/SametAtas/rein-openhands)
+([PyPI](https://pypi.org/project/rein-openhands/)) is a deterministic
+`SecurityAnalyzer` for OpenHands. It grades the code or command an action would
+run, in place of the built-in `LLMSecurityAnalyzer`:
 
 ```bash
 pip install rein-openhands
 ```
+
 ```python
+from openhands.sdk import Conversation
+from openhands.sdk.security import ConfirmRisky, SecurityRisk
+
 from rein_openhands import ReinSecurityAnalyzer
 
-agent = Agent(llm=llm, tools=tools, security_analyzer=ReinSecurityAnalyzer())
+conversation = Conversation(agent=agent, workspace=".")
+conversation.set_security_analyzer(ReinSecurityAnalyzer())
+conversation.set_confirmation_policy(ConfirmRisky(threshold=SecurityRisk.HIGH))
 ```
+
+### Coven
+
+[`coven-rein`](https://github.com/SametAtas/coven-rein) watches a Coven session
+and runs `rein review --diff` on each change. On BLOCK it can feed the findings
+back to the agent or kill the session.
 
 ### VS Code
 
 The [rein VS Code extension](https://marketplace.visualstudio.com/items?itemName=sametatas.rein)
-shows rein's findings inline as you edit, and reviews the workspace, the staged
-git diff, or a commit message on demand. Also on
-[Open VSX](https://open-vsx.org/extension/sametatas/rein).
+shows findings inline as you edit, and reviews the workspace, the staged git
+diff, or a commit message on demand. Source:
+[SametAtas/rein-vscode](https://github.com/SametAtas/rein-vscode). Also on
+[Open VSX](https://open-vsx.org/extension/sametatas/rein). The extension needs
+the `rein` command on PATH (`pipx install rein-engine`).
+
+### MCP
+
+Install the MCP extra, then start the stdio server:
+
+```bash
+pip install "rein-engine[mcp]"
+rein-mcp
+```
+
+From a clone: `pip install -e ".[mcp]"`.
+
+Client config (Claude Desktop or any MCP client):
+
+```json
+{
+  "mcpServers": {
+    "rein": {
+      "command": "rein-mcp",
+      "transport": "stdio"
+    }
+  }
+}
+```
+
+The server exposes eight tools: `scan_secrets`, `check_commit`, `lint_code`,
+`scan_diff`, `check_security`, `review_code`, `suggest_fixes`, and
+`review_diff`. `review_code` and `review_diff` accept an optional `config`
+object with the same shape as `.rein.toml`.
 
 ## Configuration
 
-Control the engine declaratively with a `.rein.toml` file at the root of your project to configure the `rein review` verdict policy, disable specific rules, and enable external detectors:
+A `.rein.toml` file at the project root sets the `rein review` verdict policy,
+disables rules, adds custom regex rules, and enables external detectors:
 
 ```toml
 [policy]
@@ -173,36 +257,42 @@ severity = "low"
 message = "Avoid print() in production code"
 
 [detectors]
-# Declaratively enable external detectors (must be installed separately).
-# Note: semgrep is a multi-language, rule-based detector and is heavier, so it is opt-in.
+# External detectors must be installed separately.
+# semgrep is multi-language and heavier, so it stays opt-in.
 bandit = true
 gitleaks = true
 ruff = true
 semgrep = true
 ```
 
-You can override the path via `rein review --config path/to.toml .`.
+Override the path with `rein review --config path/to.toml .`.
 
 ## Layout
 
 ```text
 src/rein/
-  core/      pure checks: findings.py, pragmas.py, diffs.py, secrets.py, security.py, lint.py, commits.py, review.py, remediation.py, ruff.py, bandit.py, gitleaks.py
+  core/      pure checks: findings, secrets, security, lint, commits, review,
+             remediation, import resolution, names, plus optional detector parsers
   report.py  shared output formatting and exit codes
+  loop.py    agent steering loop (pure; agent injected)
   cli/       command-line adapter
   mcp/       MCP server adapter (stdio)
   hooks/     git pre-commit adapter
-tests/       one test file per module
+tests/       pytest, one file per module
+examples/    runnable agent integrations
 ```
 
 ## Steering an agent
 
-Agents can use rein to check and correct their own code before committing. The reference implementation for this steering loop is `rein.loop.run_loop` (pure, bounded, agent injected).
+Agents can use rein to check and correct their own code before committing. The
+reference implementation is `rein.loop.run_loop` (pure, bounded, agent injected).
 
-1. An LLM agent generates a patch.
+1. An agent generates a patch.
 2. The loop runs `review()` or `review_diff()`.
-3. If the verdict is `BLOCK`, the loop fetches `suggest_fixes()` and feeds the findings + guidance back to the agent as a prompt.
-4. The agent revises the code. The loop repeats until the verdict passes or the iteration bound is hit.
+3. If the verdict is `BLOCK`, the loop fetches `suggest_fixes()` and feeds the
+   findings and guidance back to the agent.
+4. The agent revises the code. The loop repeats until the verdict passes or the
+   iteration bound is hit.
 
 See `examples/guarded_agent.py` for a runnable demonstration.
 
@@ -217,40 +307,6 @@ rein review --baseline .rein-baseline.json .
 ```
 
 Findings already in the baseline are suppressed; only new ones trigger a BLOCK.
-
-## Use from an agent
-
-Install with MCP support:
-
-```bash
-pip install -e ".[mcp]"
-```
-
-Start the stdio server:
-
-```bash
-rein-mcp
-```
-
-Client config snippet (e.g. for Claude Desktop or any MCP client):
-
-```json
-{
-  "mcpServers": {
-    "rein": {
-      "command": "rein-mcp",
-      "transport": "stdio"
-    }
-  }
-}
-```
-
-The server exposes eight tools: ``scan_secrets``, ``check_commit``, ``lint_code``, ``scan_diff``, ``check_security``, ``review_code``, ``suggest_fixes``, and ``review_diff``. The review tools (``review_code`` and ``review_diff``) accept an optional ``config`` object (same shape as ``.rein.toml``) to steer with a custom policy.
-
-A configurable ``Policy`` turns findings into a verdict and is how rein adapts to different standards and domains.
-
-The rule the code follows: detection stays in `core` and returns `Finding`
-objects; adapters only gather input, call `core`, and render the result.
 
 ## Test
 
